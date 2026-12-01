@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use rmcp::ServiceExt;
 
-use logix_engine::packages::{PackageManager, manifest, remote_config};
+use logix_engine::packages::{self, PackageManager, manifest, remote_config};
 use logix_engine::state::{self, EngineState};
 use logix_engine::{catalog, logging, paths, server};
 
@@ -159,7 +159,7 @@ fn main() -> ExitCode {
         }
         None => remote_config::ConfigSource::regular(),
     };
-    let packages = PackageManager::with_remote_config(
+    let mut packages = PackageManager::with_remote_config(
         &resolved,
         source,
         !args.no_auto_download,
@@ -177,6 +177,21 @@ fn main() -> ExitCode {
             Path::new(&folder).display(),
             catalog::DEV_CATALOG_VAR
         );
+    }
+    // An unpacked logix-core folder to use instead of the downloaded package:
+    // a diagnostic setting. A bad value is an error, never ignored.
+    if let Some(folder) = std::env::var_os(packages::DEV_CORE_VAR).filter(|v| !v.is_empty()) {
+        let core_dir = match packages::check_dev_core_folder(Path::new(&folder), &state::platform())
+        {
+            Ok(dir) => dir,
+            Err(e) => return fail(&format!("{}: {e}", packages::DEV_CORE_VAR)),
+        };
+        log::warn!(
+            "Using the FPGA tools in {} ({})",
+            core_dir.display(),
+            packages::DEV_CORE_VAR
+        );
+        packages = packages.with_dev_core(core_dir);
     }
     let state = EngineState {
         engine_folder: args.engine_folder.clone(),

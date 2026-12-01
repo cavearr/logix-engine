@@ -28,13 +28,21 @@ async fn engine() -> EngineState {
     let folder = engine_folder();
     std::fs::create_dir_all(&folder).unwrap();
     let folder = dunce::canonicalize(folder).unwrap();
-    let packages = PackageManager::with_remote_config(
+    let mut packages = PackageManager::with_remote_config(
         &folder,
         remote_config::repo_file_source(),
         true,
         &state::platform(),
         manifest::GITHUB,
     );
+    if let Some(dev_core) =
+        std::env::var_os(logix_engine::packages::DEV_CORE_VAR).filter(|v| !v.is_empty())
+    {
+        let core_dir =
+            logix_engine::packages::check_dev_core_folder(Path::new(&dev_core), &state::platform())
+                .expect("valid LOGIX_ENGINE_DEV_CORE_FOLDER");
+        packages = packages.with_dev_core(core_dir);
+    }
     READY
         .get_or_init(|| async {
             let missing = packages.needing_download(&["logix-core"]).await.unwrap();
@@ -1586,15 +1594,23 @@ fn the_wrong_fpga_error_suggests_the_most_likely_boards() {
 async fn the_pinned_catalog_fits_the_pinned_core() {
     use logix_engine::catalog;
     use logix_engine::packages::CATALOG;
+    use logix_engine::tools::get_engine_info::PackageStatus;
     let state = engine().await;
-    let missing = state.packages.needing_download(&[CATALOG]).await.unwrap();
-    let phases = Phases::new(Arc::new(NoProgress), missing.len());
-    state
-        .packages
-        .ensure(&missing, true, &phases, &CancellationToken::new())
-        .await
-        .expect("download logix-catalog");
+    state.packages.load_if_empty().await.unwrap();
     let spec = state.packages.spec(CATALOG).unwrap().clone();
+    if state.packages.status(&spec) != PackageStatus::Ready {
+        let phases = Phases::new(Arc::new(NoProgress), 1);
+        state
+            .packages
+            .ensure(
+                std::slice::from_ref(&spec),
+                true,
+                &phases,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("download logix-catalog");
+    }
     let pinned = catalog::read_folder(&state.packages.package_dir(&spec)).unwrap();
     let core = state
         .packages

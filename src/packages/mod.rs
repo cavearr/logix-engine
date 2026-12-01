@@ -47,6 +47,11 @@ use remote_config::ConfigSource;
 pub const CATALOG: &str = "logix-catalog";
 /// The package with the FPGA tools.
 pub const CORE: &str = "logix-core";
+/// The variable naming an unpacked logix-core folder (such as
+/// scripts/build-dev.sh's output in a logix-core clone) that the engine
+/// uses instead of its downloaded logix-core package: a diagnostic setting,
+/// for trying toolchain changes without a release.
+pub const DEV_CORE_VAR: &str = "LOGIX_ENGINE_DEV_CORE_FOLDER";
 /// The core's own description of its components, at its top.
 pub const CORE_METADATA: &str = "logix-core.json";
 /// The platform key of a package file that serves every platform.
@@ -123,8 +128,53 @@ pub fn read_core_components(
     Some(meta.components)
 }
 
+/// Checks an unpacked logix-core folder for `DEV_CORE_VAR`, returning its
+/// canonical path when valid: it must exist, hold a readable `logix-core.json`
+/// (format 1 when set) for `expected_platform`, and list at least one
+/// component.
+pub fn check_dev_core_folder(folder: &Path, expected_platform: &str) -> Result<PathBuf, String> {
+    if !folder.is_dir() {
+        return Err(format!("no such folder: {}", folder.display()));
+    }
+    let resolved = dunce::canonicalize(folder)
+        .map_err(|e| format!("can't resolve {}: {e}", folder.display()))?;
+    let meta_path = resolved.join(CORE_METADATA);
+    let text = fs::read_to_string(&meta_path)
+        .map_err(|e| format!("can't read {}: {e}", meta_path.display()))?;
+    let meta: CoreMetadata =
+        serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", meta_path.display()))?;
+    if let Some(format) = meta.format
+        && format != 1
+    {
+        return Err(format!(
+            "unsupported {} format {format} (expected 1)",
+            meta_path.display()
+        ));
+    }
+    match meta.platform.as_deref() {
+        Some(platform) if platform == expected_platform => {}
+        Some(platform) => {
+            return Err(format!(
+                "{} is for platform {platform}, expected {expected_platform}",
+                meta_path.display()
+            ));
+        }
+        None => {
+            return Err(format!("{} has no platform field", meta_path.display()));
+        }
+    }
+    if meta.components.is_empty() {
+        return Err(format!("{} lists no components", meta_path.display()));
+    }
+    Ok(resolved)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct CoreMetadata {
+    #[serde(default)]
+    format: Option<u32>,
+    #[serde(default)]
+    platform: Option<String>,
     components: std::collections::BTreeMap<String, CoreComponent>,
     #[serde(default)]
     fpgas: CoreFpgas,
@@ -200,21 +250,6 @@ pub struct Preview {
     pub config_read: bool,
 }
 
-/// The packages whose release differs from `old` to `new`.
-fn updates_between(old: &Manifest, new: &Manifest) -> Vec<Update> {
-    new.packages
-        .iter()
-        .filter_map(|p| {
-            let from = old.get(&p.name).map(|o| o.version.clone());
-            (from.as_deref() != Some(&p.version)).then(|| Update {
-                name: p.name.clone(),
-                from: from.map(|f| manifest::shown_version(&f)),
-                to: manifest::shown_version(&p.version),
-            })
-        })
-        .collect()
-}
-
 /// The remote config in use, for get_engine_info.
 #[derive(Debug, Clone)]
 pub struct RemoteInfo {
@@ -236,6 +271,9 @@ pub struct PackageManager {
     /// Where package files are downloaded from (manifest::GITHUB, or a test
     /// server).
     download_base: String,
+    /// A local unpacked logix-core folder from DEV_CORE_VAR, used instead of
+    /// the downloaded logix-core package.
+    dev_core: Option<PathBuf>,
 }
 
 fn download_error(name: &str, problem: impl std::fmt::Display) -> ToolError {
@@ -260,6 +298,7 @@ impl PackageManager {
             remote: None,
             platform: platform.to_string(),
             download_base: download_base.to_string(),
+            dev_core: None,
         }
     }
 
@@ -289,7 +328,44 @@ impl PackageManager {
             }),
             platform: platform.to_string(),
             download_base: download_base.to_string(),
+            dev_core: None,
         }
+    }
+
+    /// Uses an unpacked logix-core folder instead of the downloaded
+    /// logix-core package (`DEV_CORE_VAR`).
+    pub fn with_dev_core(mut self, folder: PathBuf) -> Self {
+        self.dev_core = Some(folder);
+        self
+    }
+
+    /// The local logix-core folder from `DEV_CORE_VAR`, when set.
+    pub fn dev_core_dir(&self) -> Option<&Path> {
+        self.dev_core.as_deref()
+    }
+
+    /// Whether a package is replaced by a local folder from a diagnostic
+    /// setting (`DEV_CORE_VAR` or `catalog::DEV_CATALOG_VAR`).
+    pub fn is_overridden(&self, name: &str) -> bool {
+        (name == CORE && self.dev_core.is_some())
+            || (name == CATALOG && crate::catalog::source().is_some_and(|s| s.local))
+    }
+
+    /// The packages whose release differs from `old` to `new`, excluding any
+    /// package replaced by a local folder.
+    fn updates_between(&self, old: &Manifest, new: &Manifest) -> Vec<Update> {
+        new.packages
+            .iter()
+            .filter(|p| !self.is_overridden(&p.name))
+            .filter_map(|p| {
+                let from = old.get(&p.name).map(|o| o.version.clone());
+                (from.as_deref() != Some(&p.version)).then(|| Update {
+                    name: p.name.clone(),
+                    from: from.map(|f| manifest::shown_version(&f)),
+                    to: manifest::shown_version(&p.version),
+                })
+            })
+            .collect()
     }
 
     /// The package set in use. Empty until a remote config has been read.
@@ -361,13 +437,13 @@ impl PackageManager {
         let config_read = read.is_some();
         let old = self.manifest();
         let (updates, set) = match read {
-            Some((new, _)) => (updates_between(&old, &new), Arc::new(new)),
+            Some((new, _)) => (self.updates_between(&old, &new), Arc::new(new)),
             None => (vec![], old),
         };
         let to_download = set
             .packages
             .iter()
-            .filter(|s| self.status(s) != PackageStatus::Ready)
+            .filter(|s| !self.is_overridden(&s.name) && self.status(s) != PackageStatus::Ready)
             .cloned()
             .collect();
         Ok(Preview {
@@ -444,7 +520,7 @@ impl PackageManager {
         new: Manifest,
         channel: remote_config::Channel,
     ) -> Vec<Update> {
-        let updates = updates_between(&self.manifest(), &new);
+        let updates = self.updates_between(&self.manifest(), &new);
         let now = remote_config::now();
         let cached = remote_config::Cached {
             source: remote.source.location.clone(),
@@ -535,25 +611,42 @@ impl PackageManager {
         })
     }
 
+    /// The folder of the logix-core in use: the local folder from
+    /// `DEV_CORE_VAR`, else the downloaded package's folder.
+    pub fn core_dir(&self) -> Result<PathBuf, ToolError> {
+        if let Some(dir) = &self.dev_core {
+            return Ok(dir.clone());
+        }
+        Ok(self.package_dir(&self.spec(CORE)?))
+    }
+
     /// The core's components, from its `logix-core.json`, when the core is
-    /// downloaded and the file is readable.
+    /// ready (downloaded or from `DEV_CORE_VAR`) and the file is readable.
     pub fn core_components(&self) -> Option<std::collections::BTreeMap<String, CoreComponent>> {
+        if let Some(dir) = &self.dev_core {
+            return read_core_components(dir);
+        }
         let spec = self.manifest().get(CORE)?.clone();
         read_core_components(&self.package_dir(&spec))
     }
 
-    /// The FPGAs the downloaded core's tools can build, from its
-    /// `logix-core.json`.
+    /// The FPGAs the core's tools can build, from its `logix-core.json`.
     pub fn core_fpgas(&self) -> Option<CoreFpgas> {
-        let spec = self.manifest().get(CORE)?.clone();
-        let text = fs::read_to_string(self.package_dir(&spec).join(CORE_METADATA)).ok()?;
+        let dir = match &self.dev_core {
+            Some(dir) => dir.clone(),
+            None => {
+                let spec = self.manifest().get(CORE)?.clone();
+                self.package_dir(&spec)
+            }
+        };
+        let text = fs::read_to_string(dir.join(CORE_METADATA)).ok()?;
         let meta: CoreMetadata = serde_json::from_str(&text).ok()?;
         Some(meta.fpgas)
     }
 
     /// The folder of a core component, such as `oss-cad-suite`.
     pub fn component_dir(&self, component: &str) -> Result<PathBuf, ToolError> {
-        let core = self.package_dir(&self.spec(CORE)?);
+        let core = self.core_dir()?;
         Ok(
             match self
                 .core_components()
@@ -568,8 +661,14 @@ impl PackageManager {
     /// The folder with a core component's programs: the first of its PATH
     /// folders in `logix-core.json`.
     pub fn bin_dir(&self, component: &str) -> Result<PathBuf, ToolError> {
-        let core = self.package_dir(&self.spec(CORE)?);
+        let core = self.core_dir()?;
         let components = self.core_components().ok_or_else(|| {
+            if self.dev_core.is_some() {
+                return ToolError::setup(format!(
+                    "The {CORE} folder from {DEV_CORE_VAR} ({}) has no readable {CORE_METADATA}.",
+                    core.display()
+                ));
+            }
             mark_damaged(&core);
             ToolError::setup(format!(
                 "The {CORE} package has no readable {CORE_METADATA}."
@@ -647,13 +746,24 @@ impl PackageManager {
     }
 
     /// The packages, by name, that aren't downloaded and intact, in the set
-    /// in use. Reads the remote config first only when there's none in use
-    /// yet: an operation never switches to newer releases (only
-    /// check_updates does), so a host knows what every call runs on.
+    /// in use. Skips packages replaced by a local folder from a diagnostic
+    /// setting; when all requested packages are overridden, returns empty
+    /// without reading the remote config. Reads the remote config first only
+    /// when there's none in use yet: an operation never switches to newer
+    /// releases (only check_updates does), so a host knows what every call
+    /// runs on.
     pub async fn needing_download(&self, names: &[&str]) -> Result<Vec<PackageSpec>, ToolError> {
+        let to_check: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| !self.is_overridden(name))
+            .collect();
+        if to_check.is_empty() {
+            return Ok(Vec::new());
+        }
         self.load_if_empty().await?;
         let mut out = Vec::new();
-        for name in names {
+        for name in to_check {
             let spec = self.spec(name)?;
             if self.status(&spec) != PackageStatus::Ready {
                 out.push(spec);
@@ -1200,4 +1310,189 @@ fn unpack(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_dev_core(dir: &Path, platform: &str) {
+        fs::create_dir_all(dir.join("oss-cad-suite/bin")).unwrap();
+        let meta = serde_json::json!({
+            "format": 1,
+            "platform": platform,
+            "components": {
+                "oss-cad-suite": {
+                    "description": "OSS CAD Suite",
+                    "folder": "oss-cad-suite",
+                    "run": { "path": ["oss-cad-suite/bin"] },
+                    "source": { "repo": "YosysHQ/oss-cad-suite-build", "release": "2026-11-04" }
+                }
+            },
+            "fpgas": {
+                "ice40": [{ "device": "up5k", "package": "sg48" }]
+            }
+        });
+        fs::write(dir.join(CORE_METADATA), meta.to_string()).unwrap();
+    }
+
+    #[test]
+    fn check_dev_core_folder_validates_structure_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        assert!(
+            check_dev_core_folder(&missing, "darwin-arm64")
+                .unwrap_err()
+                .contains("no such folder")
+        );
+
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(
+            check_dev_core_folder(&empty, "darwin-arm64")
+                .unwrap_err()
+                .contains(CORE_METADATA)
+        );
+
+        let bad_json = tmp.path().join("bad-json");
+        fs::create_dir(&bad_json).unwrap();
+        fs::write(bad_json.join(CORE_METADATA), "{not json").unwrap();
+        assert!(
+            check_dev_core_folder(&bad_json, "darwin-arm64")
+                .unwrap_err()
+                .contains("invalid")
+        );
+
+        let bad_format = tmp.path().join("bad-format");
+        fs::create_dir(&bad_format).unwrap();
+        fs::write(
+            bad_format.join(CORE_METADATA),
+            r#"{"format": 2, "platform": "darwin-arm64", "components": {}}"#,
+        )
+        .unwrap();
+        assert!(
+            check_dev_core_folder(&bad_format, "darwin-arm64")
+                .unwrap_err()
+                .contains("format 2")
+        );
+
+        let no_platform = tmp.path().join("no-platform");
+        fs::create_dir(&no_platform).unwrap();
+        fs::write(
+            no_platform.join(CORE_METADATA),
+            r#"{"format": 1, "components": {}}"#,
+        )
+        .unwrap();
+        assert!(
+            check_dev_core_folder(&no_platform, "darwin-arm64")
+                .unwrap_err()
+                .contains("no platform")
+        );
+
+        let wrong_platform = tmp.path().join("wrong-platform");
+        write_dev_core(&wrong_platform, "linux-x86-64");
+        let err = check_dev_core_folder(&wrong_platform, "darwin-arm64").unwrap_err();
+        assert!(
+            err.contains("linux-x86-64") && err.contains("darwin-arm64"),
+            "{err}"
+        );
+
+        let no_components = tmp.path().join("no-components");
+        fs::create_dir(&no_components).unwrap();
+        fs::write(
+            no_components.join(CORE_METADATA),
+            r#"{"format": 1, "platform": "darwin-arm64", "components": {}}"#,
+        )
+        .unwrap();
+        assert!(
+            check_dev_core_folder(&no_components, "darwin-arm64")
+                .unwrap_err()
+                .contains("no components")
+        );
+
+        let ok = tmp.path().join("ok-core");
+        write_dev_core(&ok, "darwin-arm64");
+        let resolved = check_dev_core_folder(&ok, "darwin-arm64").unwrap();
+        assert_eq!(resolved, dunce::canonicalize(&ok).unwrap());
+    }
+
+    #[tokio::test]
+    async fn overridden_packages_skip_remote_config_and_preview() {
+        crate::catalog::use_test_copy();
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = tmp.path().join("engine");
+        fs::create_dir(&engine).unwrap();
+        let core = tmp.path().join("dev-core");
+        write_dev_core(&core, "test-platform");
+        let core = check_dev_core_folder(&core, "test-platform").unwrap();
+
+        // An unreachable remote config: overridden packages never contact it.
+        let pm = PackageManager::with_remote_config(
+            &engine,
+            ConfigSource {
+                location: "http://127.0.0.1:9/001/".into(),
+                is_override: true,
+            },
+            true,
+            "test-platform",
+            "http://127.0.0.1:9",
+        )
+        .with_dev_core(core.clone());
+
+        assert!(pm.is_overridden(CORE));
+        assert!(pm.is_overridden(CATALOG));
+        assert_eq!(pm.dev_core_dir(), Some(core.as_path()));
+        assert_eq!(pm.core_dir().unwrap(), core);
+        assert_eq!(
+            pm.component_dir("oss-cad-suite").unwrap(),
+            core.join("oss-cad-suite")
+        );
+        assert_eq!(
+            pm.bin_dir("oss-cad-suite").unwrap(),
+            core.join("oss-cad-suite/bin")
+        );
+        assert!(pm.core_fpgas().unwrap().contains_key("ice40"));
+        assert!(pm.needing_download(&[CORE]).await.unwrap().is_empty());
+        assert!(
+            pm.needing_download(&[CATALOG, CORE])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Fixed manifest with missing packages: preview omits both overridden ones.
+        let manifest_json = serde_json::json!({
+            "packages": [
+                {
+                    "name": CATALOG,
+                    "version": "2026-01-02",
+                    "files": { "any": { "owner": "t", "repo": "c", "tag": "2026-01-02", "file": "c.tgz", "sha256": "0".repeat(64) } }
+                },
+                {
+                    "name": CORE,
+                    "version": "2026-01-02",
+                    "files": { "test-platform": { "owner": "t", "repo": "k", "tag": "2026-01-02", "file": "k.tgz", "sha256": "0".repeat(64) } }
+                }
+            ]
+        });
+        let manifest = Manifest::parse(&manifest_json.to_string()).unwrap();
+        let fixed = PackageManager::new(
+            &engine,
+            Arc::new(manifest),
+            "test-platform",
+            "http://127.0.0.1:9",
+        )
+        .with_dev_core(core.clone());
+        let preview = fixed.preview(false, true).await.unwrap();
+        assert!(preview.updates.is_empty());
+        assert!(preview.to_download.is_empty());
+
+        // Missing logix-core.json in a dev core gives a setup error naming
+        // DEV_CORE_VAR without suggesting download_packages.
+        fs::remove_file(core.join(CORE_METADATA)).unwrap();
+        let err = pm.bin_dir("oss-cad-suite").unwrap_err();
+        assert_eq!(err.category, crate::errors::Category::Setup);
+        assert!(err.message.contains(DEV_CORE_VAR), "{}", err.message);
+        assert!(err.action.is_none());
+    }
 }

@@ -63,7 +63,8 @@ pub struct GetEngineInfoOutput {
     pub log_file: String,
     /// Every package the engine uses, from its remote config, with its
     /// status. Empty until the engine has read its remote config (before
-    /// its first operation that needs packages).
+    /// its first operation that needs packages), except logix-core when
+    /// LOGIX_ENGINE_DEV_CORE_FOLDER is set.
     pub packages: Vec<PackageInfo>,
     /// The engine's remote config: where its package releases come from.
     pub remote_config: RemoteConfigInfo,
@@ -86,12 +87,14 @@ pub struct GetEngineInfoOutput {
     /// set for it, on top of the host's own (none today). Its arguments
     /// check syntax only (Verible's style rules would flood beginners;
     /// lint finds design problems) and turn hover info on. Omitted until
-    /// the FPGA tools (logix-core) are downloaded.
+    /// the FPGA tools (logix-core) are ready (downloaded or from
+    /// LOGIX_ENGINE_DEV_CORE_FOLDER).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language_server: Option<LanguageServer>,
     /// The developer settings in effect: the environment variables the
     /// engine reads for development and diagnostics (LOGIX_ENGINE_CHANNEL,
-    /// LOGIX_ENGINE_DEV_REMOTE_CONFIG, LOGIX_ENGINE_DEV_CATALOG_FOLDER), each
+    /// LOGIX_ENGINE_DEV_REMOTE_CONFIG, LOGIX_ENGINE_DEV_CATALOG_FOLDER,
+    /// LOGIX_ENGINE_DEV_CORE_FOLDER, LOGIX_ENGINE_DEV_VIEWER_FOLDER), each
     /// with its value, when set. Omitted when none is, as for users.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub developer_settings: Vec<crate::versions::DeveloperSetting>,
@@ -220,18 +223,25 @@ pub struct CatalogInfo {
     pub local: bool,
 }
 
-/// A package (logix-catalog or logix-core) and whether it's downloaded.
+/// A package (logix-catalog or logix-core) and whether it's ready.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PackageInfo {
     /// The package name: logix-catalog or logix-core.
     pub name: String,
-    /// The package version: its release date, as yyyy.mm.dd.
-    #[schemars(pattern(r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$"))]
+    /// The package version: its release date, as yyyy.mm.dd, or "local" for
+    /// a folder from LOGIX_ENGINE_DEV_CORE_FOLDER or
+    /// LOGIX_ENGINE_DEV_CATALOG_FOLDER.
+    #[schemars(pattern(r"^([0-9]{4}\.[0-9]{2}\.[0-9]{2}|local)$"))]
     pub version: String,
+    /// True when the engine reads a local folder from a diagnostic setting
+    /// (LOGIX_ENGINE_DEV_CORE_FOLDER or LOGIX_ENGINE_DEV_CATALOG_FOLDER)
+    /// instead of its downloaded package; omitted otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
     pub status: PackageStatus,
     /// The tools in logix-core, each its upstream release in a folder of
-    /// its own, when the core is downloaded; empty otherwise, and for
+    /// its own, when the core is ready; empty otherwise, and for
     /// logix-catalog.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentInfo>,
@@ -369,38 +379,75 @@ pub fn remote_config_info(packages: &PackageManager) -> RemoteConfigInfo {
 
 /// Every package the engine uses, with its status.
 pub fn package_list(state: &EngineState) -> Vec<PackageInfo> {
-    state
-        .packages
-        .manifest()
+    let manifest = state.packages.manifest();
+    if manifest.packages.is_empty() {
+        return match state.packages.dev_core_dir() {
+            Some(core_dir) => vec![local_core_package_info(&state.packages, core_dir)],
+            None => Vec::new(),
+        };
+    }
+    manifest
         .packages
         .iter()
         .map(|spec| package_info(&state.packages, spec))
         .collect()
 }
 
-/// One package's name, version, status and, for a downloaded core, its
-/// components.
+fn core_components_info(
+    packages: &PackageManager,
+    core_dir: &std::path::Path,
+) -> Vec<ComponentInfo> {
+    packages
+        .core_components()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, c)| ComponentInfo {
+            bin_folder: core_dir
+                .join(c.run.path.first().unwrap_or(&c.folder))
+                .display()
+                .to_string(),
+            name,
+            description: c.description,
+        })
+        .collect()
+}
+
+fn local_core_package_info(packages: &PackageManager, core_dir: &std::path::Path) -> PackageInfo {
+    PackageInfo {
+        name: crate::packages::CORE.into(),
+        version: "local".into(),
+        local: true,
+        status: PackageStatus::Ready,
+        components: core_components_info(packages, core_dir),
+    }
+}
+
+/// One package's name, version, status and, for a ready core, its components.
 pub fn package_info(packages: &PackageManager, spec: &PackageSpec) -> PackageInfo {
+    if spec.name == crate::packages::CORE
+        && let Some(core_dir) = packages.dev_core_dir()
+    {
+        return local_core_package_info(packages, core_dir);
+    }
+    if spec.name == crate::packages::CATALOG && crate::catalog::source().is_some_and(|s| s.local) {
+        return PackageInfo {
+            name: spec.name.clone(),
+            version: "local".into(),
+            local: true,
+            status: PackageStatus::Ready,
+            components: Vec::new(),
+        };
+    }
     let status = packages.status(spec);
     PackageInfo {
         name: spec.name.clone(),
         version: crate::packages::manifest::shown_version(&spec.version),
+        local: false,
         status,
         components: match (status, spec.name.as_str()) {
-            (PackageStatus::Ready, crate::packages::CORE) => packages
-                .core_components()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, c)| ComponentInfo {
-                    bin_folder: packages
-                        .package_dir(spec)
-                        .join(c.run.path.first().unwrap_or(&c.folder))
-                        .display()
-                        .to_string(),
-                    name,
-                    description: c.description,
-                })
-                .collect(),
+            (PackageStatus::Ready, crate::packages::CORE) => {
+                core_components_info(packages, &packages.package_dir(spec))
+            }
             _ => Vec::new(),
         },
     }
@@ -422,6 +469,7 @@ mod tests {
         let core = |status| PackageInfo {
             name: crate::packages::CORE.into(),
             version: "2026.11.22".into(),
+            local: false,
             status,
             components: vec![ComponentInfo {
                 name: "verible".into(),
