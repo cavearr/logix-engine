@@ -160,26 +160,39 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-/// The package a program in `bin_dir` came from, from the engine folder
-/// layout packages/<name>/<version>/..., with the core component it's in,
-/// such as "logix-core 2026.11.10 (oss-cad-suite)" (the version as people see
-/// it; the folder is named by the release tag).
+/// The package a program in `bin_dir` came from: from the engine folder
+/// layout packages/<name>/<version>/... (with the version as people see it),
+/// or from a local logix-core folder (holding `logix-core.json`), with the
+/// core component it's in, such as "logix-core 2026.11.10 (oss-cad-suite)"
+/// or "logix-core local (oss-cad-suite)".
 fn package_of(program: &Path, bin_dir: &Path) -> Option<String> {
     if program.parent() != Some(bin_dir) {
         return None;
     }
-    let version_dir = bin_dir.ancestors().find(|a| {
+    if let Some(version_dir) = bin_dir.ancestors().find(|a| {
         a.parent().and_then(Path::parent).and_then(Path::file_name) == Some("packages".as_ref())
-    })?;
-    let name = version_dir.parent()?.file_name()?.to_string_lossy();
-    let version =
-        crate::packages::manifest::shown_version(&version_dir.file_name()?.to_string_lossy());
-    match bin_dir.strip_prefix(version_dir).ok()?.components().next() {
+    }) {
+        let name = version_dir.parent()?.file_name()?.to_string_lossy();
+        let version =
+            crate::packages::manifest::shown_version(&version_dir.file_name()?.to_string_lossy());
+        return match bin_dir.strip_prefix(version_dir).ok()?.components().next() {
+            Some(c) => Some(format!(
+                "{name} {version} ({})",
+                c.as_os_str().to_string_lossy()
+            )),
+            None => Some(format!("{name} {version}")),
+        };
+    }
+    let core_dir = bin_dir
+        .ancestors()
+        .find(|a| a.join(crate::packages::CORE_METADATA).is_file())?;
+    match bin_dir.strip_prefix(core_dir).ok()?.components().next() {
         Some(c) => Some(format!(
-            "{name} {version} ({})",
+            "{} local ({})",
+            crate::packages::CORE,
             c.as_os_str().to_string_lossy()
         )),
-        None => Some(format!("{name} {version}")),
+        None => Some(format!("{} local", crate::packages::CORE)),
     }
 }
 
@@ -309,6 +322,24 @@ mod tests {
         // A program from elsewhere, such as a custom programmer command.
         let r = record(Path::new("/opt/x/flash"), &[], Path::new("/b"), bin);
         assert_eq!(r.package, None);
+    }
+
+    #[test]
+    fn records_commands_from_a_local_core_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = tmp.path().join("my-dev-core");
+        let bin = core.join("oss-cad-suite/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(core.join(crate::packages::CORE_METADATA), "{}").unwrap();
+        let r = record(&bin.join("yosys"), &[], tmp.path(), &bin);
+        assert_eq!(
+            r.package.as_deref(),
+            Some("logix-core local (oss-cad-suite)")
+        );
+
+        // A program directly in the local core root.
+        let r = record(&core.join("tool"), &[], tmp.path(), &core);
+        assert_eq!(r.package.as_deref(), Some("logix-core local"));
     }
 
     #[cfg(unix)]

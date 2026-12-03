@@ -26,6 +26,7 @@ async fn start(engine_folder: &Path, extra: &[&str]) -> RunningService<RoleClien
     cmd.arg("--engine-folder")
         .arg(engine_folder)
         .args(extra)
+        .env_remove(logix_engine::packages::DEV_CORE_VAR)
         .env(
             logix_engine::catalog::DEV_CATALOG_VAR,
             logix_engine::catalog::test_copy_folder(),
@@ -374,7 +375,8 @@ async fn without_its_catalog_package_a_board_tool_is_a_setup_error() {
     cmd.arg("--engine-folder")
         .arg(tmp.path().join("engine"))
         .arg("--no-auto-download")
-        .env_remove(logix_engine::catalog::DEV_CATALOG_VAR);
+        .env_remove(logix_engine::catalog::DEV_CATALOG_VAR)
+        .env_remove(logix_engine::packages::DEV_CORE_VAR);
     let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
     let r = call(&client, "get_catalog", json!({"boards": ["*"]})).await;
     assert_eq!(r.is_error, Some(true));
@@ -555,10 +557,13 @@ async fn build_streams_tool_output_when_asked() {
 
     // The releases the repo's remote config names, as the build tests use.
     let mut cmd = Command::new(ENGINE);
-    cmd.arg("--engine-folder").arg(&engine).env(
-        logix_engine::packages::remote_config::DEV_REMOTE_CONFIG_VAR,
-        logix_engine::packages::remote_config::repo_file_source().location,
-    );
+    cmd.arg("--engine-folder")
+        .arg(&engine)
+        .env_remove(logix_engine::packages::DEV_CORE_VAR)
+        .env(
+            logix_engine::packages::remote_config::DEV_REMOTE_CONFIG_VAR,
+            logix_engine::packages::remote_config::repo_file_source().location,
+        );
     let handler = OutputClient::default();
     let client = handler
         .clone()
@@ -659,5 +664,219 @@ async fn build_streams_tool_output_when_asked() {
         rewritten["text"].as_str(),
         "{rewritten:?}"
     );
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn bad_dev_core_folder_stops_before_starting_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine_folder = tmp.path().join("engine");
+
+    let missing = tmp.path().join("does-not-exist");
+    let no_meta = tmp.path().join("no-meta");
+    std::fs::create_dir(&no_meta).unwrap();
+    let wrong_platform = tmp.path().join("wrong-platform");
+    std::fs::create_dir(&wrong_platform).unwrap();
+    std::fs::write(
+        wrong_platform.join(logix_engine::packages::CORE_METADATA),
+        json!({
+            "format": 1,
+            "platform": "other-platform",
+            "components": {
+                "oss-cad-suite": {
+                    "description": "OSS CAD Suite",
+                    "folder": "oss-cad-suite",
+                    "run": { "path": ["oss-cad-suite/bin"] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let empty_components = tmp.path().join("empty-components");
+    std::fs::create_dir(&empty_components).unwrap();
+    std::fs::write(
+        empty_components.join(logix_engine::packages::CORE_METADATA),
+        json!({
+            "format": 1,
+            "platform": logix_engine::state::platform(),
+            "components": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (case, folder, expected) in [
+        ("missing", &missing, "no such folder"),
+        ("no metadata", &no_meta, "logix-core.json"),
+        ("wrong platform", &wrong_platform, "other-platform"),
+        ("empty components", &empty_components, "no components"),
+    ] {
+        let out = std::process::Command::new(ENGINE)
+            .arg("--engine-folder")
+            .arg(&engine_folder)
+            .env_remove(logix_engine::catalog::DEV_CATALOG_VAR)
+            .env(logix_engine::packages::DEV_CORE_VAR, folder)
+            .output()
+            .expect("launch the engine");
+        assert!(!out.status.success(), "{case}: expected non-zero exit");
+        assert!(out.stdout.is_empty(), "{case}: stdout must stay empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(logix_engine::packages::DEV_CORE_VAR) && stderr.contains(expected),
+            "{case}: unexpected stderr:\n{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dev_core_folder_works_offline_and_appears_in_get_engine_info() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine_folder = tmp.path().join("engine");
+    let core = tmp.path().join("local-core");
+    let verible_bin = core.join("verible/bin");
+    std::fs::create_dir_all(core.join("oss-cad-suite/bin")).unwrap();
+    std::fs::create_dir_all(&verible_bin).unwrap();
+    let ls_program = verible_bin.join(format!(
+        "verible-verilog-ls{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::write(&ls_program, "").unwrap();
+    std::fs::write(
+        core.join(logix_engine::packages::CORE_METADATA),
+        json!({
+            "format": 1,
+            "platform": logix_engine::state::platform(),
+            "components": {
+                "oss-cad-suite": {
+                    "description": "YosysHQ OSS CAD Suite",
+                    "folder": "oss-cad-suite",
+                    "run": { "path": ["oss-cad-suite/bin"] },
+                    "source": {
+                        "upstream": "https://github.com/YosysHQ/oss-cad-suite-build",
+                        "repo": "YosysHQ/oss-cad-suite-build",
+                        "release": "2026-11-04"
+                    }
+                },
+                "verible": {
+                    "description": "CHIPS Alliance Verible",
+                    "folder": "verible",
+                    "run": { "path": ["verible/bin"] },
+                    "source": {
+                        "upstream": "https://github.com/chipsalliance/verible",
+                        "repo": "chipsalliance/verible",
+                        "release": "v0.0-4051"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let canonical_core = dunce::canonicalize(&core).unwrap();
+    let canonical_ls = canonical_core.join("verible/bin").join(format!(
+        "verible-verilog-ls{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+
+    let mut cmd = Command::new(ENGINE);
+    cmd.arg("--engine-folder")
+        .arg(&engine_folder)
+        .arg("--no-auto-download")
+        .env(
+            logix_engine::catalog::DEV_CATALOG_VAR,
+            logix_engine::catalog::test_copy_folder(),
+        )
+        .env(logix_engine::packages::DEV_CORE_VAR, &core);
+    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+
+    let tools = client.list_all_tools().await.unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t.name == "get_engine_info")
+        .expect("listed");
+
+    let result = call(&client, "get_engine_info", json!({})).await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let out = result
+        .structured_content
+        .clone()
+        .expect("structured content");
+    assert_matches_schema(tool.output_schema.as_ref().unwrap(), &out);
+
+    let settings = out["developer_settings"].as_array().expect("listed");
+    assert!(
+        settings.iter().any(|s| {
+            s["name"] == logix_engine::packages::DEV_CORE_VAR
+                && s["value"] == core.display().to_string()
+        }),
+        "{settings:?}"
+    );
+
+    let packages = out["packages"].as_array().expect("packages");
+    assert_eq!(packages.len(), 1, "{packages:?}");
+    assert_eq!(packages[0]["name"], "logix-core");
+    assert_eq!(packages[0]["version"], "local");
+    assert_eq!(packages[0]["local"], true);
+    assert_eq!(packages[0]["status"], "ready");
+    let components = packages[0]["components"].as_array().expect("components");
+    assert_eq!(components.len(), 2, "{components:?}");
+
+    assert_eq!(
+        out["language_server"],
+        json!({
+            "command": canonical_ls.display().to_string(),
+            "args": ["--ruleset=none", "--lsp_enable_hover=true"],
+            "env": {}
+        })
+    );
+
+    let children = out["versions"]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 1, "{children:?}");
+    let core_entry = &children[0];
+    assert_eq!(core_entry["name"], "logix-core");
+    assert_eq!(core_entry["version"], "local folder");
+    assert_eq!(core_entry["kind"], "package");
+    assert_eq!(
+        core_entry["overridden_by"],
+        logix_engine::packages::DEV_CORE_VAR
+    );
+    assert_eq!(
+        core_entry["notes"],
+        json!(["dev override: LOGIX_ENGINE_DEV_CORE_FOLDER"])
+    );
+    assert_eq!(
+        core_entry["details"],
+        json!([
+            { "label": "Folder", "value": canonical_core.display().to_string() },
+            { "label": "Variable", "value": logix_engine::packages::DEV_CORE_VAR }
+        ])
+    );
+    let third_party = core_entry["children"]
+        .as_array()
+        .expect("third-party children");
+    let third_party_names: Vec<&str> = third_party
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(third_party_names, ["OSS CAD Suite", "Verible"]);
+
+    let report = out["report"].as_str().unwrap();
+    assert!(
+        report.contains(&format!(
+            "  {} = {}",
+            logix_engine::packages::DEV_CORE_VAR,
+            core.display()
+        )),
+        "{report}"
+    );
+    assert!(report.contains("logix-core local folder"), "{report}");
+    assert!(
+        report.contains("dev override: LOGIX_ENGINE_DEV_CORE_FOLDER"),
+        "{report}"
+    );
+    assert!(report.contains("OSS CAD Suite 2026-11-04"), "{report}");
+    assert!(report.contains("Verible v0.0-4051"), "{report}");
+
     client.cancel().await.unwrap();
 }

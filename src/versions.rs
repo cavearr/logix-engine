@@ -133,6 +133,7 @@ pub fn developer_settings() -> Vec<DeveloperSetting> {
         crate::packages::remote_config::CHANNEL_VAR,
         crate::packages::remote_config::DEV_REMOTE_CONFIG_VAR,
         crate::catalog::DEV_CATALOG_VAR,
+        crate::packages::DEV_CORE_VAR,
         crate::viewer::DEV_VIEWER_VAR,
     ]
     .iter()
@@ -205,10 +206,17 @@ pub fn engine_entry(state: &EngineState) -> VersionEntry {
     // logix-core first, then the rest in the config's order.
     let mut specs: Vec<&PackageSpec> = manifest.packages.iter().collect();
     specs.sort_by_key(|s| s.name != CORE);
-    let children = specs
-        .into_iter()
-        .map(|spec| package_entry(&state.packages, spec, &named_by))
-        .collect();
+    let children = if specs.is_empty() {
+        match state.packages.dev_core_dir() {
+            Some(folder) => vec![local_core_entry(&state.packages, folder)],
+            None => Vec::new(),
+        }
+    } else {
+        specs
+            .into_iter()
+            .map(|spec| package_entry(&state.packages, spec, &named_by))
+            .collect()
+    };
     VersionEntry {
         name: "Logix Engine".into(),
         version: state::ENGINE_VERSION.into(),
@@ -221,9 +229,33 @@ pub fn engine_entry(state: &EngineState) -> VersionEntry {
     }
 }
 
+/// The version entry for a local logix-core folder from `DEV_CORE_VAR`,
+/// keeping its bundled third-party releases underneath.
+fn local_core_entry(packages: &PackageManager, folder: &std::path::Path) -> VersionEntry {
+    let var = crate::packages::DEV_CORE_VAR;
+    VersionEntry {
+        name: CORE.into(),
+        version: "local folder".into(),
+        kind: VersionKind::Package,
+        channel: None,
+        overridden_by: Some(var.into()),
+        notes: vec![format!("dev override: {var}")],
+        details: vec![
+            detail("Folder", folder.display().to_string()),
+            detail("Variable", var),
+        ],
+        children: third_party_entries(packages.core_components().unwrap_or_default()),
+    }
+}
+
 /// A package's entry: the release the remote config names, and for a
 /// ready logix-core, its third-party releases.
 fn package_entry(packages: &PackageManager, spec: &PackageSpec, named_by: &str) -> VersionEntry {
+    if spec.name == CORE
+        && let Some(folder) = packages.dev_core_dir()
+    {
+        return local_core_entry(packages, folder);
+    }
     if spec.name == CATALOG
         && let Some(s) = crate::catalog::source().filter(|s| s.local)
     {

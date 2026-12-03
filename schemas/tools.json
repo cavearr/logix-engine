@@ -62,7 +62,7 @@
           "type": "string"
         },
         "packages": {
-          "description": "Every package the engine uses, from its remote config, with its\nstatus. Empty until the engine has read its remote config (before\nits first operation that needs packages).",
+          "description": "Every package the engine uses, from its remote config, with its\nstatus. Empty until the engine has read its remote config (before\nits first operation that needs packages), except logix-core when\nLOGIX_ENGINE_DEV_CORE_FOLDER is set.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PackageInfo"
@@ -85,7 +85,7 @@
           "$ref": "#/$defs/HdlExtensions"
         },
         "language_server": {
-          "description": "Verible's Verilog language server, for a host that runs it itself\nfor live errors and other help while the user types: the command\n(its absolute path), its arguments and the environment variables to\nset for it, on top of the host's own (none today). Its arguments\ncheck syntax only (Verible's style rules would flood beginners;\nlint finds design problems) and turn hover info on. Omitted until\nthe FPGA tools (logix-core) are downloaded.",
+          "description": "Verible's Verilog language server, for a host that runs it itself\nfor live errors and other help while the user types: the command\n(its absolute path), its arguments and the environment variables to\nset for it, on top of the host's own (none today). Its arguments\ncheck syntax only (Verible's style rules would flood beginners;\nlint finds design problems) and turn hover info on. Omitted until\nthe FPGA tools (logix-core) are ready (downloaded or from\nLOGIX_ENGINE_DEV_CORE_FOLDER).",
           "anyOf": [
             {
               "$ref": "#/$defs/LanguageServer"
@@ -96,7 +96,7 @@
           ]
         },
         "developer_settings": {
-          "description": "The developer settings in effect: the environment variables the\nengine reads for development and diagnostics (LOGIX_ENGINE_CHANNEL,\nLOGIX_ENGINE_DEV_REMOTE_CONFIG, LOGIX_ENGINE_DEV_CATALOG_FOLDER), each\nwith its value, when set. Omitted when none is, as for users.",
+          "description": "The developer settings in effect: the environment variables the\nengine reads for development and diagnostics (LOGIX_ENGINE_CHANNEL,\nLOGIX_ENGINE_DEV_REMOTE_CONFIG, LOGIX_ENGINE_DEV_CATALOG_FOLDER,\nLOGIX_ENGINE_DEV_CORE_FOLDER, LOGIX_ENGINE_DEV_VIEWER_FOLDER), each\nwith its value, when set. Omitted when none is, as for users.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/DeveloperSetting"
@@ -131,7 +131,7 @@
       ],
       "$defs": {
         "PackageInfo": {
-          "description": "A package (logix-catalog or logix-core) and whether it's downloaded.",
+          "description": "A package (logix-catalog or logix-core) and whether it's ready.",
           "type": "object",
           "properties": {
             "name": {
@@ -139,15 +139,19 @@
               "type": "string"
             },
             "version": {
-              "description": "The package version: its release date, as yyyy.mm.dd.",
+              "description": "The package version: its release date, as yyyy.mm.dd, or \"local\" for\na folder from LOGIX_ENGINE_DEV_CORE_FOLDER or\nLOGIX_ENGINE_DEV_CATALOG_FOLDER.",
               "type": "string",
-              "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$"
+              "pattern": "^([0-9]{4}\\.[0-9]{2}\\.[0-9]{2}|local)$"
+            },
+            "local": {
+              "description": "True when the engine reads a local folder from a diagnostic setting\n(LOGIX_ENGINE_DEV_CORE_FOLDER or LOGIX_ENGINE_DEV_CATALOG_FOLDER)\ninstead of its downloaded package; omitted otherwise.",
+              "type": "boolean"
             },
             "status": {
               "$ref": "#/$defs/PackageStatus"
             },
             "components": {
-              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is downloaded; empty otherwise, and for\nlogix-catalog.",
+              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is ready; empty otherwise, and for\nlogix-catalog.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/ComponentInfo"
@@ -553,7 +557,7 @@
           ]
         },
         "PackageInfo": {
-          "description": "A package (logix-catalog or logix-core) and whether it's downloaded.",
+          "description": "A package (logix-catalog or logix-core) and whether it's ready.",
           "type": "object",
           "properties": {
             "name": {
@@ -561,15 +565,19 @@
               "type": "string"
             },
             "version": {
-              "description": "The package version: its release date, as yyyy.mm.dd.",
+              "description": "The package version: its release date, as yyyy.mm.dd, or \"local\" for\na folder from LOGIX_ENGINE_DEV_CORE_FOLDER or\nLOGIX_ENGINE_DEV_CATALOG_FOLDER.",
               "type": "string",
-              "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$"
+              "pattern": "^([0-9]{4}\\.[0-9]{2}\\.[0-9]{2}|local)$"
+            },
+            "local": {
+              "description": "True when the engine reads a local folder from a diagnostic setting\n(LOGIX_ENGINE_DEV_CORE_FOLDER or LOGIX_ENGINE_DEV_CATALOG_FOLDER)\ninstead of its downloaded package; omitted otherwise.",
+              "type": "boolean"
             },
             "status": {
               "$ref": "#/$defs/PackageStatus"
             },
             "components": {
-              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is downloaded; empty otherwise, and for\nlogix-catalog.",
+              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is ready; empty otherwise, and for\nlogix-catalog.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/ComponentInfo"
@@ -777,7 +785,7 @@
           ]
         },
         "PackageInfo": {
-          "description": "A package (logix-catalog or logix-core) and whether it's downloaded.",
+          "description": "A package (logix-catalog or logix-core) and whether it's ready.",
           "type": "object",
           "properties": {
             "name": {
@@ -785,15 +793,19 @@
               "type": "string"
             },
             "version": {
-              "description": "The package version: its release date, as yyyy.mm.dd.",
+              "description": "The package version: its release date, as yyyy.mm.dd, or \"local\" for\na folder from LOGIX_ENGINE_DEV_CORE_FOLDER or\nLOGIX_ENGINE_DEV_CATALOG_FOLDER.",
               "type": "string",
-              "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$"
+              "pattern": "^([0-9]{4}\\.[0-9]{2}\\.[0-9]{2}|local)$"
+            },
+            "local": {
+              "description": "True when the engine reads a local folder from a diagnostic setting\n(LOGIX_ENGINE_DEV_CORE_FOLDER or LOGIX_ENGINE_DEV_CATALOG_FOLDER)\ninstead of its downloaded package; omitted otherwise.",
+              "type": "boolean"
             },
             "status": {
               "$ref": "#/$defs/PackageStatus"
             },
             "components": {
-              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is downloaded; empty otherwise, and for\nlogix-catalog.",
+              "description": "The tools in logix-core, each its upstream release in a folder of\nits own, when the core is ready; empty otherwise, and for\nlogix-catalog.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/ComponentInfo"

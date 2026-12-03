@@ -1312,3 +1312,94 @@ fn check_updates_refuses_unknown_inputs() {
     );
     assert!(err.is_err());
 }
+
+#[tokio::test]
+async fn dev_core_is_skipped_by_needing_download_preview_refresh_and_download_packages() {
+    let r = remote_setup();
+    let core_dir = r._tmp.path().join("dev-core");
+    std::fs::create_dir_all(core_dir.join("oss-cad-suite/bin")).unwrap();
+    std::fs::write(
+        core_dir.join(logix_engine::packages::CORE_METADATA),
+        serde_json::json!({
+            "format": 1,
+            "platform": PLATFORM,
+            "components": {
+                "oss-cad-suite": {
+                    "description": "OSS CAD Suite",
+                    "folder": "oss-cad-suite",
+                    "run": { "path": ["oss-cad-suite/bin"] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core_dir = logix_engine::packages::check_dev_core_folder(&core_dir, PLATFORM).unwrap();
+
+    let pm = r.pm(true, false).with_dev_core(core_dir.clone());
+    // Asking only for logix-core needs no download and doesn't touch the server.
+    assert!(
+        pm.needing_download(&["logix-core"])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r.server.count(), 0);
+
+    // Asking for both downloads only logix-catalog.
+    let needed = pm.needing_download(&BOTH).await.unwrap();
+    assert_eq!(needed.len(), 1);
+    assert_eq!(needed[0].name, "logix-catalog");
+    pm.ensure(&needed, true, &phases(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!r.engine.join("packages/logix-core").exists());
+
+    // A new config bumping both core and catalog: preview and refresh omit logix-core.
+    put_release(
+        &r.server,
+        "core",
+        "2026-01-03",
+        &format!("core-{PLATFORM}-20260103.tgz"),
+        &good_package(),
+    );
+    r.server.put(
+        &config_path(),
+        config_text("2026-01-03")
+            .replace("2026-01-02", "2026-01-03")
+            .as_bytes(),
+    );
+    let preview = pm.preview(true, true).await.unwrap();
+    assert_eq!(preview.updates.len(), 1);
+    assert_eq!(preview.updates[0].name, "logix-catalog");
+    assert_eq!(preview.to_download.len(), 1);
+    assert_eq!(preview.to_download[0].name, "logix-catalog");
+
+    let updates = pm.refresh(true, true).await.unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].name, "logix-catalog");
+
+    // Even download_packages with force: true skips the overridden logix-core.
+    let state = EngineState {
+        engine_folder: r.engine.display().to_string(),
+        engine_folder_resolved: r.engine.clone(),
+        auto_download: true,
+        command_line: vec![],
+        log_file: r.engine.join("logs/test.log"),
+        packages: pm,
+    };
+    let input: download_packages::DownloadPackagesInput =
+        serde_json::from_value(serde_json::json!({"force": true})).unwrap();
+    let call = Call::new(Arc::new(NoProgress), CancellationToken::new());
+    let out = download_packages::run(&state, input, &call).await.unwrap();
+    assert_eq!(out.downloaded, ["logix-catalog"]);
+    assert!(!r.engine.join("packages/logix-core").exists());
+    let core_info = out
+        .packages
+        .iter()
+        .find(|p| p.name == "logix-core")
+        .expect("core listed");
+    assert_eq!(core_info.version, "local");
+    assert!(core_info.local);
+    assert_eq!(core_info.status, PackageStatus::Ready);
+}

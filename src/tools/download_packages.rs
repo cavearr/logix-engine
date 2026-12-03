@@ -178,6 +178,7 @@ pub async fn run(
     let needed = if input.force {
         names
             .iter()
+            .filter(|n| !state.packages.is_overridden(n))
             .filter_map(|n| state.packages.manifest().get(n).cloned())
             .collect()
     } else {

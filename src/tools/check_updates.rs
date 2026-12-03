@@ -287,6 +287,7 @@ mod tests {
         let package = |name: &str, version: &str| PackageInfo {
             name: name.into(),
             version: version.into(),
+            local: false,
             status: PackageStatus::Ready,
             components: Vec::new(),
         };
