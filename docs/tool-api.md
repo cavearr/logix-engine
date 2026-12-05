@@ -1,6 +1,6 @@
 # Tool API
 
-The Logix Engine is an MCP server that offers FPGA tools: lint, test, simulate, format, diagram, build, program a board, list devices, compare boards, list an FPGA's pins and more. This document describes those tools for the people who use them:
+The Logix Engine is an MCP server that offers FPGA tools: lint, test, simulate, format, diagram, build, program a board, list devices, compare boards and more. This document describes those tools for the people who use them:
 
 - **AI agent users.** An AI agent connected to the Logix Engine reads the tool names, descriptions and schemas itself and decides which tools to call. You mostly need the concepts: boards and board variants, folders, testbenches, and what results and errors mean.
 - **Application developers.** A hardcoded client, such as the Logix IDE, launches the Logix Engine, calls its tools with JSON arguments over MCP and reads the JSON results. You need the full reference: every input and output field, the errors, and the progress and live output notifications.
@@ -107,7 +107,7 @@ Operations that work on a design take these fields. Paths are absolute unless no
 
 ### Display paths
 
-Every tool that reports files (`lint`, `test`, `simulate`, `format`, `diagram`, `build`, `program_board`, `list_devices`, `install_driver`, `uninstall_driver`, `get_catalog` and `get_board_file`) takes an optional `display_paths`, which says how to name paths in what people read. A host that gives the engine copies of the user's files, such as unsaved editor text in a scratch folder, uses it so messages name the files the user knows.
+Every tool that reports files (`lint`, `test`, `simulate`, `format`, `diagram`, `build`, `program_board`, `list_devices`, `install_driver`, `uninstall_driver` and `get_catalog`) takes an optional `display_paths`, which says how to name paths in what people read. A host that gives the engine copies of the user's files, such as unsaved editor text in a scratch folder, uses it so messages name the files the user knows.
 
 ```json
 "display_paths": {
@@ -132,9 +132,9 @@ Every tool that reports files (`lint`, `test`, `simulate`, `format`, `diagram`, 
 
 ### Board specification
 
-The `board` field is a board ID: a catalog ID, such as `"icestick"`, or the ID of one of the host's own boards. [Custom boards](custom-boards.md) explains them step by step, for people and AI agents. Every tool that deals with boards (`build`, `lint`, `test`, `simulate`, `diagram`, `program_board`, `list_devices`, `install_driver`, `uninstall_driver`, `get_catalog`, `get_board_file` and `compare_boards`) takes the same optional `custom_boards_folder`, the absolute path of a folder with the host's own boards, which is independent of the board a request selects:
+The `board` field is a board ID: a catalog ID, such as `"icestick"`, or the ID of one of the host's own boards. [Custom boards](custom-boards.md) explains them step by step, for people and AI agents. Every tool that deals with boards (`build`, `lint`, `test`, `simulate`, `diagram`, `program_board`, `list_devices`, `install_driver`, `uninstall_driver`, `get_catalog` and `compare_boards`) takes the same optional `custom_boards_folder`, the absolute path of a folder with the host's own boards, which is independent of the board a request selects:
 
-- **Format.** The folder holds one file per board, in [Logix Catalog](https://www.openlogix.org/logix-catalog/model/)'s format, named by the board's ID: `my-tang-nano-9k.json` is the board `my-tang-nano-9k`. The engine reads every `*.json` file in the folder and ignores other files; an empty folder means no boards. Each file has `name`, the FPGA as `fpga_id` (a catalog ID: the catalog has every FPGA the toolchain supports, so custom boards add boards, never FPGAs), its `variants`, written out in full, with their USB filters, and optional `resources`. It's exactly a Logix Catalog board file, so a board copies between the catalog and a project as a file, name and all; one from `get_catalog` needs its variants' `usb` filters added, which `get_catalog` leaves out, while `get_board_file` gives a board's complete file. `dimensions` are ignored.
+- **Format.** The folder holds one file per board, in [Logix Catalog](https://www.openlogix.org/logix-catalog/model/)'s format, named by the board's ID: `my-tang-nano-9k.json` is the board `my-tang-nano-9k`. The engine reads every `*.json` file in the folder and ignores other files; an empty folder means no boards. Each file has `name`, the FPGA as `fpga_id` (a catalog ID: the catalog has every FPGA the toolchain supports, so custom boards add boards, never FPGAs), its `variants`, written out in full, with their USB filters, and optional `resources`. It's exactly a Logix Catalog board file, so a board copies between the catalog and a project as a file, name and all; one from `get_catalog` needs its variants' `usb` filters added, which `get_catalog` leaves out. `dimensions` are ignored.
 - **Schema.** The format has a JSON Schema, which Logix Catalog owns, at `https://www.openlogix.org/schemas/logix-board-v1.json` (`boards_schema` in `get_engine_info`). Every catalog board file names it. A file may name it with a `"$schema"` key, so editors that read JSON Schemas, such as VS Code, JetBrains IDEs, Zed or Neovim, check the file and complete its fields as it's written. The key is optional; when it's there, its value must be the schema the engine reads, or the file has a problem at that line. The engine checks more than the schema can, such as that `fpga_id` is a catalog FPGA. Until the first release the schema changes without a new version; after it, it only gains optional fields, and a breaking change gets a new address (`-v2`).
 
   ```json
@@ -1061,7 +1061,7 @@ Returns the board catalog (the `logix-catalog` release the engine's remote confi
 | --- | --- | --- |
 | `boards` | map of board definitions | Board definitions by ID, the custom boards folder's with `custom: true`, without their variants' `usb` filters: which devices are a board is the engine's own matter, and `list_devices` gives each device the boards it may be. Each variant has a `label` for people, its connection and memory labels, such as "USB · Flash" or "FT232H adapter · RAM". Boards have their `resources` when known (see resource), and each resource, besides its catalog fields, has words for people: `type_label` (its type, such as "Clock", "LEDs" or "RGB LED", plural when it has several pins), `pins_text` (its pins, labeled where a type has several kinds, such as "R 40, G 41, B 39", "TX 6, RX 4", or an LED matrix's "1, 2; R 3, G 4, B 5"; an unwired header pin is "–") and `notes_text` (one text: the clock's frequency, the active level, the I/O standard, "Needs: …" for each requirement and its `user_notes`, such as "12 MHz. From the on-board iCELink's 12 MHz clock output."; omitted when there's nothing), before its `ai_hints`. Each `drive` requirement, the board's and its resources', has a `text` too, such as "Drive wifi_gpio0 (L2) high: GPIO0 of the board's ESP32 WiFi module: …" (a `setup`'s own `text` says it already). A frontend shows them as they are; in a board file they're a problem |
 | `fpgas` | map of FPGA definitions | FPGA definitions by catalog ID, each with a `label` for people: its family, part number and size, such as "Lattice iCE40 ICE40HX4K-TQ144 (8k)" |
-| `families` | map of objects | FPGA families by ID (`ice40`, `ecp5`, `gw1n`, `gw2a`, `gw5a`, `artix7`, `spartan7`, `zynq7000`, as FPGA definitions name them), each with `label` (its name for people, with its vendor, such as "Lattice iCE40" or "Gowin GW2A"), `short_label` (such as "iCE40"), `constraint_extension` (its pin constraint files' extension, without the dot, such as `pcf`: the build takes only this format for its boards), `constraint_comment` (what starts a comment line in those files: `#` for `.pcf`, `.lpf` and `.xdc`, `//` for `.cst`; the formats have no block comment every tool accepts, so an editor's Comment/Uncomment uses it), `io_standards` (the I/O standards its pin files can give a resource, in the order to offer them, such as `LVCMOS33`; empty for iCE40, whose pin files have none; a resource with another is a problem), `order` (its place in the engine's order, 0 first) and `toolchain` (the toolchain that builds it: `ice40`, `ecp5`, `gowin` or `openxc7`; for logs and diagnostics, while people see the family), so frontends don't keep their own lists |
+| `families` | map of objects | FPGA families by ID (`ice40`, `ecp5`, `gw1n`, `gw2a`, `gw5a`, `artix7`, `spartan7`, `zynq7000`, as FPGA definitions name them), each with `label` (its name for people, with its vendor, such as "Lattice iCE40" or "Gowin GW2A"), `short_label` (such as "iCE40"), `constraint_extension` (its pin constraint files' extension, without the dot, such as `pcf`: the build takes only this format for its boards), `constraint_comment` (what starts a comment line in those files: `#` for `.pcf`, `.lpf` and `.xdc`, `//` for `.cst`; the formats have no block comment every tool accepts, so an editor's Comment/Uncomment uses it), `order` (its place in the engine's order, 0 first) and `toolchain` (the toolchain that builds it: `ice40`, `ecp5`, `gowin` or `openxc7`; for logs and diagnostics, while people see the family), so frontends don't keep their own lists |
 
 **Errors:** request errors for unknown sections or IDs. Engine errors.
 
@@ -1139,14 +1139,6 @@ A board with a choice, such as the iCESugar-Pro, which can be programmed to flas
 
 **Trust and notes.** Each catalog variant has `tested`: true when its programming is known to work, because it was tried on the board or is used unchanged by a tool that people rely on; false when it hasn't been tried on hardware, such as a board moved to a different programmer. A change rated low risk after checking the programmer's source keeps `tested` true: every openFPGALoader command through an FTDI chip names the chosen device with `--busdev-num ${BUS}:${DEV}` (openFPGALoader's FTDI drivers then open that device), a change made without hardware tests. Optional `user_notes` give warnings and missing information for its users, such as a USB filter that also matches other boards, or a step needed before programming. The catalog file also keeps `maintainer_notes`, where each variant's settings come from and why they changed, which `get_catalog` doesn't return. A USB filter can't always tell one board model from another: boards that use the same USB chip and report the same names look alike to the engine. Hosts can show both fields where users pick a board.
 
-## get_board_file tool
-
-Returns a board's complete board file, in Logix Catalog's format, as the engine uses it, so a host can save it as a board of its own or share it, such as Logix IDE's Save as New Board, a catalog contribution or a problem report. It's read-only.
-
-Its inputs: `board`, the board's ID (required: a catalog board's, or one of the custom boards folder's), and the optional `custom_boards_folder` and `display_paths`, as for `get_catalog` (see Board specification and Display paths). An ID that isn't a known board is a request error.
-
-Its outputs: `board`, the ID as given, and `file`, the board file as a JSON object: `$schema` first (the board schema's address), then `name`, `fpga_id`, `variants`, `requires`, `resources` and `ai_hints`, in the file's order, the empty ones left out. Unlike `get_catalog`, it gives the file's own fields only: each variant with its `usb` filter, and no `dimensions`, `label` or words for people (`type_label`, `pins_text`, `notes_text`); `maintainer_notes` stay out, as in `get_catalog`. Saved under a new ID in a custom boards folder, with a new `name`, the file is a board of its own: a frontend can start a new board from any board this way, a catalog board or a custom one.
-
 ## compare_boards tool
 
 Compares two boards, such as a project's board and one it may move to. It returns facts, not advice: what they mean for a project is the host's decision. A host that keeps a project's sources as they are may warn about each difference; one that adapts projects may convert the pin file or regenerate FPGA-specific parts.
@@ -1195,46 +1187,6 @@ Output:
     {"aspect": "clock", "same": "yes", "from": [12], "to": [12], "text": "Same clock: 12 MHz."},
     {"aspect": "leds", "same": "no", "from": 1, "to": 8, "text": "LEDs: 1 → 8."}
   ]
-}
-```
-
-## get_fpga_pins tool
-
-Lists a catalog FPGA's package pins: the names a board's pin fields may use (`pin`, `pins`, `tx`, `rx`, an RGB LED's colors, header positions), as board files and constraint files name them, such as `35` or `B2`. A host uses it to suggest and check pins where people type them, such as a custom board's form (Logix IDE's Board Setup). It reads the device databases the place and route tools check pins against, in logix-core: icebox's chip databases (iCE40), Project Trellis's (ECP5), Apicula's (Gowin) and Project X-Ray's (Xilinx). So a pin it lists is one a build accepts, and one it doesn't list fails the build.
-
-Only pins the FPGA's I/O can use are listed: power, ground and configuration-only pins are in none of these databases. It takes a catalog FPGA, since a custom board names one too (its `fpga_id`). It downloads logix-core first if it's missing (see Packages). The databases are read once and kept while the engine runs.
-
-**Table 61.** get_fpga_pins tool inputs
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `fpga_id` | string | Yes | The FPGA's catalog ID, as a board's `fpga_id` and get_catalog's `fpgas` give it, such as `ice40up5k-sg48` |
-
-**Table 62.** get_fpga_pins tool outputs
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `fpga_id` | string | The FPGA's ID, as given |
-| `part_number` | string | The vendor's part number, such as `ICE40UP5K-SG48` |
-| `pins` | list of objects | The package pins, in natural order (`A2` before `A10`), each with `pin` (its name) and, where the database gives one, `function` (what the pin is: for Gowin its I/O and functions, such as `IOL5A/JTAGSEL_N`; for Xilinx its function, such as `IO_L1P_T0_34`). iCE40 and ECP5 pins have no `function` |
-
-**Errors:** a request error for an FPGA that isn't in the catalog. Setup errors when logix-core can't be downloaded or is damaged. Engine errors.
-
-**Example**
-
-Input:
-
-```json
-{ "fpga_id": "ice40up5k-sg48" }
-```
-
-Output (shortened):
-
-```json
-{
-  "fpga_id": "ice40up5k-sg48",
-  "part_number": "ICE40UP5K-SG48",
-  "pins": [{"pin": "2"}, {"pin": "3"}, {"pin": "4"}, {"pin": "6"}, {"pin": "9"}, {"pin": "10"}]
 }
 ```
 
