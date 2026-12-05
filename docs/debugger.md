@@ -199,7 +199,9 @@ net = "main.u_ctrl.state"
   would otherwise fail with a message that doesn't name the debugger),
   and `list_nets` marks them (`can_watch` and `can_drive` false, with
   `why_not`). The top module's ports can be watched, but not driven
-  (`can_drive` false).
+  (`can_drive` false), and so can a net nothing in the design reads, such
+  as an output of an instance left unconnected (`can_drive` false, with
+  `why_not`): driving it would change nothing, and the build refuses it.
 - A `net` can also be a list that combines one-bit nets and pins into one
   bus, for watch and drive alike: `net = ["pin.21", "pin.20", "pin.19",
   "pin.18"]` with `name = "switches_n"`. The first member is the
@@ -1014,7 +1016,11 @@ see the cost to-do under To do before porting.
   Read now (none of them when the build watches no nets, since there's
   nothing to read, unless the link or the engine is down), then the port
   at the right, each port by its name alone, its description as the
-  menu's hover text, and a rescan button; it wraps on narrow windows. The
+  menu's hover text, with no rescan button: the panel scans the ports again
+  as the pointer or the focus reaches the menu, and every 3 seconds while
+  it's in view, rebuilding the menu only when the list changed (the user's
+  request, 2026-12-04; an open menu can't change, so the scan comes first);
+  it wraps on narrow windows. The
   board is in the title (`Logix Debug · <board ID>` in a browser; a host's
   window gives its own, such as Logix IDE's project and board names). The refresh rate is in the Watch section, next to the plot's
   time window.
