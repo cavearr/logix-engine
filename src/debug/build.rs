@@ -23,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{Toolchain, VariantChoice};
-use crate::errors::{Category, Diagnostic, ToolError};
+use crate::errors::{ActionCode, Category, Diagnostic, ToolError};
 use crate::state::EngineState;
 use crate::tools::Call;
 use crate::tools::build as engine_build;
@@ -524,6 +524,56 @@ struct Link {
     clks_per_bit: u32,
 }
 
+/// The error for a design whose ports sit on the debugger's UART pins
+/// (Q6: version 1 can't share the UART), naming every such port, with the
+/// choose_debug_uart action and the ports in data.ports, so a host can ask
+/// for another UART, each port's pin in data.pins, and the UART's pins in
+/// data.tx and data.rx. None when
+/// no port is on them.
+fn uart_conflict(pins: &BTreeMap<String, String>, tx: &str, rx: &str) -> Option<ToolError> {
+    let mut on: Vec<(&String, &String)> = pins
+        .iter()
+        .filter(|(_, pin)| pin.as_str() == tx || pin.as_str() == rx)
+        .collect();
+    on.sort_by_key(|(_, pin)| pin.as_str() != tx);
+    if on.is_empty() {
+        return None;
+    }
+    let placed: Vec<String> = on
+        .iter()
+        .map(|(port, pin)| {
+            let role = if pin.as_str() == tx { "TX" } else { "RX" };
+            format!("{role} pin {pin} ({port})")
+        })
+        .collect();
+    let ports: Vec<&String> = on.iter().map(|(port, _)| *port).collect();
+    let port_pins: BTreeMap<&String, &String> = on.iter().copied().collect();
+    let message = format!(
+        "The debugger's UART pins are already used by the design: {}. Remove them from the design, or choose another UART for the debugger.",
+        join_and(&placed),
+    );
+    Some(
+        ToolError::new(Category::Design, message)
+            .with_action(
+                ActionCode::ChooseDebugUart,
+                "Remove the design's ports on the debugger's UART pins, or choose another UART for the debugger (uplink's tx and rx), such as a USB serial adapter's.",
+            )
+            .with_data("ports", ports)
+            .with_data("pins", port_pins)
+            .with_data("tx", tx)
+            .with_data("rx", rx),
+    )
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// The UART's pins and speed, and the clock's frequency, checked.
 fn uplink(
     config: &DebugConfig,
@@ -602,15 +652,8 @@ fn uplink(
         ));
     }
     // Decided (Q6): the design can't use the debugger's UART pins.
-    for (port, pin) in pins {
-        if *pin == tx || *pin == rx {
-            return Err(ToolError::new(
-                Category::Design,
-                format!(
-                    "{pcf_name} puts {port} on pin {pin}, which the debugger's UART needs. Version 1 can't share the UART with the design: remove {port} from the debug build's design, or give the debugger other pins in uplink."
-                ),
-            ));
-        }
+    if let Some(e) = uart_conflict(pins, &tx, &rx) {
+        return Err(e);
     }
     // The clock: a top-level port (sys_clk, or main.sys_clk), whose
     // frequency the catalog gives when it's on the board's clock pin, or an
@@ -686,7 +729,7 @@ fn uplink(
 }
 
 /// Port to pin, from the toolchain's constraint file.
-fn constraint_pins(toolchain: Toolchain, text: &str) -> BTreeMap<String, String> {
+pub(crate) fn constraint_pins(toolchain: Toolchain, text: &str) -> BTreeMap<String, String> {
     match toolchain {
         Toolchain::Ecp5 => lpf_pins(text),
         Toolchain::Gowin => cst_pins(text),
@@ -1674,6 +1717,31 @@ fn diagnostic(file: &str, line: u32, message: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uart_conflict_names_every_port_and_asks_for_another_uart() {
+        let pins: BTreeMap<String, String> = [("uart_rx", "62"), ("uart_tx", "61"), ("leds", "45")]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        let e = uart_conflict(&pins, "61", "62").unwrap();
+        assert_eq!(
+            e.message,
+            "The debugger's UART pins are already used by the design: TX pin 61 (uart_tx) and RX pin 62 (uart_rx). Remove them from the design, or choose another UART for the debugger."
+        );
+        assert_eq!(e.action.unwrap().code, ActionCode::ChooseDebugUart);
+        let data = e.data.unwrap();
+        assert_eq!(data["ports"], serde_json::json!(["uart_tx", "uart_rx"]));
+        assert_eq!(
+            data["pins"],
+            serde_json::json!({"uart_rx": "62", "uart_tx": "61"})
+        );
+        assert_eq!(
+            (data["tx"].as_str(), data["rx"].as_str()),
+            (Some("61"), Some("62"))
+        );
+        assert!(uart_conflict(&pins, "1", "2").is_none());
+    }
 
     #[test]
     fn out_of_room_names_what_ran_out() {
