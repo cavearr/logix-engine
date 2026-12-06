@@ -859,6 +859,8 @@ struct TestPointPins {
 const TEST_POINT_PORT: &str = "logix_test_point_";
 
 /// Each test point pin's port, pin and I/O standard, in the map's order.
+/// Ports are numbered by bit, over every test point's bits; a bit without a
+/// pin (an empty entry) has none.
 fn test_point_ports(map: &DebugMap) -> Vec<(String, &str, Option<&str>)> {
     map.test_point
         .iter()
@@ -868,28 +870,70 @@ fn test_point_ports(map: &DebugMap) -> Vec<(String, &str, Option<&str>)> {
                 .map(|p| (p.as_str(), t.io_standard.as_deref()))
         })
         .enumerate()
+        .filter(|(_, (pin, _))| !pin.is_empty())
         .map(|(k, (pin, io))| (format!("{TEST_POINT_PORT}{k}"), pin, io))
         .collect()
 }
 
 /// The FPGA pins of a board resource: every pin it names (pin, pins, tx,
-/// rx, an RGB LED's red, green and blue, and so on).
+/// rx, an RGB LED's red, green and blue, a header's positions, and so on).
 fn resource_pins(r: &serde_json::Value) -> Vec<String> {
-    const PIN_KEYS: [&str; 8] = ["pin", "pins", "tx", "rx", "red", "green", "blue", "leds"];
-    fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+    pin_labels("", r).into_iter().map(|(_, pin)| pin).collect()
+}
+
+/// A resource's fields that hold no FPGA pins: text for people and settings.
+const NOT_PINS: [&str; 13] = [
+    "type",
+    "source",
+    "user_notes",
+    "maintainer_notes",
+    "ai_hints",
+    "requires",
+    "grid",
+    "io_standard",
+    "active",
+    "mhz",
+    "usb_interface",
+    "label",
+    "type_label",
+];
+
+/// Every FPGA pin a board resource named `name` names, each with its label:
+/// `name` for its `pin`, `name[3]` for the third of its `pins` (from 1, as
+/// a header's pins are counted) or its header position 3, `name.tx` for
+/// another field (`name.colors.red` deeper). A header's positions give
+/// only their `pin`, not their power or board nets.
+pub(crate) fn pin_labels(name: &str, r: &serde_json::Value) -> Vec<(String, String)> {
+    fn walk(v: &serde_json::Value, label: String, out: &mut Vec<(String, String)>) {
         match v {
-            serde_json::Value::String(s) => out.push(s.clone()),
-            serde_json::Value::Array(a) => a.iter().for_each(|x| leaves(x, out)),
-            serde_json::Value::Object(o) => o.values().for_each(|x| leaves(x, out)),
+            serde_json::Value::String(s) => out.push((label, s.clone())),
+            serde_json::Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, x)| walk(x, format!("{label}[{}]", i + 1), out)),
+            serde_json::Value::Object(o) => o
+                .iter()
+                .for_each(|(k, x)| walk(x, format!("{label}.{k}"), out)),
             _ => {}
         }
     }
     let mut out = Vec::new();
-    if let Some(o) = r.as_object() {
-        for k in PIN_KEYS {
-            if let Some(v) = o.get(k) {
-                leaves(v, &mut out);
+    let Some(o) = r.as_object() else {
+        return out;
+    };
+    for (k, v) in o {
+        match k.as_str() {
+            k if NOT_PINS.contains(&k) => {}
+            "pin" => walk(v, name.to_string(), &mut out),
+            "pins" => walk(v, name.to_string(), &mut out),
+            "positions" => {
+                for (pos, p) in v.as_object().into_iter().flatten() {
+                    if let Some(pin) = p["pin"].as_str() {
+                        out.push((format!("{name}[{pos}]"), pin.to_string()));
+                    }
+                }
             }
+            _ => walk(v, format!("{name}.{k}"), &mut out),
         }
     }
     out
@@ -910,7 +954,7 @@ fn test_point_pins(
     for t in &config.test_point {
         let name = t.name.as_deref().unwrap_or(&t.net);
         let list: Vec<String> = t.pins().iter().map(|p| p.trim().to_string()).collect();
-        for pin in &list {
+        for pin in list.iter().filter(|p| !p.is_empty()) {
             let busy = |why: String| {
                 Err(in_setting(
                     ToolError::new(
@@ -932,7 +976,10 @@ fn test_point_pins(
         let io_standard = t.io_standard.clone().or_else(|| {
             resources.as_object().and_then(|m| {
                 m.values()
-                    .find(|r| resource_pins(r).iter().any(|p| *p == list[0]))
+                    .find(|r| {
+                        let first = list.iter().find(|p| !p.is_empty());
+                        resource_pins(r).iter().any(|p| Some(p) == first)
+                    })
                     .and_then(|r| r["io_standard"].as_str().map(str::to_string))
             })
         });
@@ -1706,8 +1753,15 @@ fn debug_top(
     };
     let _ = writeln!(v, "  assign logix_dbg_rd = {rd};\n");
     // The test points: each net straight to its pins, the most significant bit
-    // on the first. A driven net's test point shows what the design sees.
+    // on the first, skipping bits without a pin. A driven net's test point
+    // shows what the design sees.
+    let has_pin: Vec<bool> = map
+        .test_point
+        .iter()
+        .flat_map(|t| t.pins.iter().map(|p| !p.is_empty()))
+        .collect();
     let mut k = 0;
+    let mut wrote = false;
     for ps in test_point_parts {
         for p in ps {
             let s = seen.get(p).cloned().unwrap_or_else(|| signal(p));
@@ -1718,12 +1772,15 @@ fn debug_top(
                 } else {
                     format!("{s}[{bit}]")
                 };
-                let _ = writeln!(v, "  assign {TEST_POINT_PORT}{k} = {src};");
+                if has_pin[k] {
+                    let _ = writeln!(v, "  assign {TEST_POINT_PORT}{k} = {src};");
+                    wrote = true;
+                }
                 k += 1;
             }
         }
     }
-    if k > 0 {
+    if wrote {
         let _ = writeln!(v);
     }
     let _ = writeln!(

@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::debug::build::{cells_sim, constraint_pins, read_json};
+use crate::debug::build::{cells_sim, constraint_pins, pin_labels, read_json};
 use crate::debug::pads::unreachable;
 use crate::errors::{Category, ToolError};
 use crate::state::EngineState;
@@ -34,7 +34,11 @@ impl EngineTool for ListNets {
         such as the iCE40 UltraPlus RGB LED driver's outputs, can be neither, and so can one \
         word of an array, such as top.mem[3], which debug files can't name yet). With \
         constraint_file, a one-bit port also gets its pin, and clock_mhz when that pin is \
-        the board's clock. It only reads and elaborates the design (no \
+        the board's clock. It also gives board_pins, every pin of the board's FPGA, for a \
+        host's pin menus: those on a header or PMOD first, with their position, then those \
+        no resource names, then the others; each with the resources on it and the design's \
+        port on it (with constraint_file). A test point takes any free pin, one on a header \
+        or PMOD being the easiest to reach. It only reads and elaborates the design (no \
         synthesis), so it is quick. The board is needed for its FPGA's cell library.";
     const READ_ONLY: bool = true;
     type Input = ListNetsInput;
@@ -72,6 +76,40 @@ pub struct ListNetsInput {
 pub struct ListNetsOutput {
     /// The nets, sorted by path.
     pub nets: Vec<Net>,
+    /// Every pin of the board's FPGA: those on a header or PMOD first, by
+    /// header and position, then those no resource names, in natural order,
+    /// then the other resources' pins in the board's order.
+    pub board_pins: Vec<BoardPin>,
+}
+
+/// One of the board's FPGA pins, for a host's pin menus (a test point's,
+/// the debugger's TX and RX).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BoardPin {
+    /// The FPGA pin, as constraint and debug files name it.
+    pub pin: String,
+    /// The header or PMOD it is on (a pmod or header resource), the
+    /// first when several have it. Test points take pins on one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Its position on header: from 1 on a PMOD, the header's own position
+    /// name on a header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    /// Every resource field on it, such as pmod1[2] and uart.tx.
+    pub on: Vec<String>,
+    /// Its I/O standard, from header or, without one there, the first
+    /// resource on it that gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_standard: Option<String>,
+    /// The design's port the constraint file puts on it (with
+    /// constraint_file only): a test point can't take it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// What the pin is, as get_fpga_pins gives it, when the FPGA tools'
+    /// database says (Gowin and Xilinx), such as IO_L1P_T0_34.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -199,7 +237,104 @@ pub async fn run(
     let json = read_json(&json_path)?;
     let mut nets = nets(&json, &input.top_module);
     place(&mut nets, &input.top_module, &pins, &clocks);
-    Ok(ListNetsOutput { nets })
+    let resources = serde_json::to_value(&board.resources).unwrap_or_default();
+    let core = state.packages.core_dir()?;
+    let fpga = board.fpga.clone();
+    // Unpacking a Gowin database takes a moment: off the async threads.
+    let package = tokio::task::spawn_blocking(move || crate::fpga_pins::read(&core, &fpga))
+        .await
+        .map_err(|e| ToolError::engine(format!("list_nets failed: {e}")))??;
+    let board_pins = board_pins(&resources, &pins, &package);
+    Ok(ListNetsOutput { nets, board_pins })
+}
+
+/// The board's FPGA pins (board_pins): those of its resources, then the
+/// package's others (`package`, get_fpga_pins'), with the design's port on
+/// each from the constraint file's `pins` (port to pin).
+fn board_pins(
+    resources: &serde_json::Value,
+    pins: &BTreeMap<String, String>,
+    package: &[crate::fpga_pins::FpgaPin],
+) -> Vec<BoardPin> {
+    let mut list: Vec<BoardPin> = Vec::new();
+    for (name, r) in resources.as_object().into_iter().flatten() {
+        let is_header = matches!(r["type"].as_str(), Some("pmod" | "header"));
+        let io = r["io_standard"].as_str().map(str::to_string);
+        for (label, pin) in pin_labels(name, r) {
+            let at = match list.iter().position(|p| p.pin == pin) {
+                Some(at) => at,
+                None => {
+                    list.push(BoardPin {
+                        port: pins
+                            .iter()
+                            .find(|(_, p)| **p == pin)
+                            .map(|(port, _)| port.clone()),
+                        pin,
+                        header: None,
+                        position: None,
+                        on: Vec::new(),
+                        io_standard: None,
+                        function: None,
+                    });
+                    list.len() - 1
+                }
+            };
+            let p = &mut list[at];
+            if is_header && p.header.is_none() {
+                p.position = label
+                    .strip_prefix(&format!("{name}["))
+                    .and_then(|x| x.strip_suffix(']'))
+                    .map(str::to_string);
+                p.header = Some(name.clone());
+                if io.is_some() {
+                    p.io_standard = io.clone();
+                }
+            } else if p.io_standard.is_none() && p.header.is_none() {
+                p.io_standard = io.clone();
+            }
+            p.on.push(label);
+        }
+    }
+    // The package's pins no resource names, in natural order.
+    for f in package {
+        match list.iter_mut().find(|p| p.pin == f.pin) {
+            Some(p) => p.function = f.function.clone(),
+            None => list.push(BoardPin {
+                port: pins
+                    .iter()
+                    .find(|(_, p)| **p == f.pin)
+                    .map(|(port, _)| port.clone()),
+                pin: f.pin.clone(),
+                header: None,
+                position: None,
+                on: Vec::new(),
+                io_standard: None,
+                function: f.function.clone(),
+            }),
+        }
+    }
+    // Header pins first, by header in the board's order, then by position;
+    // then the pins no resource names; then the other resources' pins.
+    let order: Vec<&String> = resources
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+        .collect();
+    let rank = |p: &BoardPin| match &p.header {
+        Some(h) => (0, order.iter().position(|k| *k == h).unwrap_or(0)),
+        None if p.on.is_empty() => (1, 0),
+        None => (2, 0),
+    };
+    let position = |p: &BoardPin| {
+        p.position
+            .as_deref()
+            .and_then(|x| x.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    // A stable sort keeps the others in the board's order.
+    list.sort_by_key(|p| (rank(p), if p.header.is_some() { position(p) } else { 0 }));
+    list
 }
 
 /// Gives each one-bit port of the top module its pin from the constraint
@@ -521,6 +656,54 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn board_pins_list_headers_first_with_what_is_on_them() {
+        let resources = json!({
+            "sys_clk": {"type": "clock", "pin": "35", "mhz": 12},
+            "uart": {"type": "uart", "tx": "6", "rx": "4", "io_standard": "LVCMOS33"},
+            "pmod1": {"type": "pmod", "pins": ["10", "6", "3"]},
+            "switches": {"type": "switches", "pins": ["18"], "active": "low"},
+            "pmod4": {"type": "header", "positions": {
+                "1": {"power": "3.3V"}, "3": {"net": "S1"},
+                "10": {"pin": "18"}, "7": {"pin": "21"}
+            }, "grid": [["1", "3"], ["10", "7"]]}
+        });
+        let pins: BTreeMap<String, String> = [("tx".to_string(), "6".to_string())].into();
+        let package: Vec<crate::fpga_pins::FpgaPin> = ["2", "3", "4", "10", "18", "21", "35", "6"]
+            .iter()
+            .map(|p| crate::fpga_pins::FpgaPin {
+                pin: p.to_string(),
+                function: (*p == "2").then(|| "IO_X".to_string()),
+            })
+            .collect();
+        let b = board_pins(&resources, &pins, &package);
+        let rows: Vec<_> = b
+            .iter()
+            .map(|b| (b.pin.as_str(), b.header.as_deref(), b.position.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("10", Some("pmod1"), Some("1")),
+                ("6", Some("pmod1"), Some("2")),
+                ("3", Some("pmod1"), Some("3")),
+                ("21", Some("pmod4"), Some("7")),
+                ("18", Some("pmod4"), Some("10")),
+                ("2", None, None),
+                ("35", None, None),
+                ("4", None, None),
+            ]
+        );
+        let six = &b[1];
+        assert_eq!(six.on, ["uart.tx", "pmod1[2]"]);
+        assert_eq!(six.port.as_deref(), Some("tx"));
+        assert_eq!(six.io_standard.as_deref(), Some("LVCMOS33"));
+        assert_eq!(b[4].on, ["switches[1]", "pmod4[10]"]);
+        assert!(b[5].on.is_empty());
+        assert_eq!(b[5].function.as_deref(), Some("IO_X"));
+        assert_eq!(b[6].on, ["sys_clk"]);
     }
 
     #[test]
