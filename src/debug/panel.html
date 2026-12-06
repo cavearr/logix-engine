@@ -61,6 +61,8 @@
   }
   details.section[open] > summary::before { transform: rotate(90deg); }
   details.section:not([open]) > summary { margin-bottom: 0; }
+  /* A folded section's number of nets, "Drive (3)"; open, its rows show them. */
+  details.section[open] > summary .count { display: none; }
   /* Each table, and its box, as wide as its content. */
   .card { display: inline-block; max-width: 100%; vertical-align: top; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .scroll { overflow-x: auto; }
@@ -77,6 +79,13 @@
   th { font-weight: 500; color: var(--muted); font-size: 12px; }
   td.mono, .mono { font-family: var(--mono); }
   td.num { text-align: right; }
+  /* A test point's pins, one line per bit: "bit N → pin P", aligned. */
+  .bit-pins { display: inline-grid; grid-template-columns: repeat(4, auto); column-gap: 6px; }
+  .bit-pins .lbl { color: var(--row, var(--muted)); }
+  .bit-pins .n { text-align: right; }
+  /* A test point's color, as a Watch or Drive row's: the net's own, so
+     one net has the same color in every section. */
+  #test-point td { color: var(--row, var(--text)); }
   #tip {
     position: fixed; z-index: 10; pointer-events: none; display: none;
     padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line);
@@ -200,7 +209,7 @@
   <div id="link" role="status" hidden></div>
   <div id="error" role="alert"><span id="error-text"></span><button id="error-close" data-tip="Dismiss" aria-label="Dismiss">×</button></div>
   <details class="section" id="section-drive" open>
-    <summary>Drive</summary>
+    <summary>Drive<span class="count" id="count-drive"></span></summary>
     <div class="card">
       <div class="scroll" id="drive-table"><table id="drive">
         <thead><tr><th>Name</th><th class="num">Bits</th><th class="center">Format</th><th>State</th><th>Value</th></tr></thead>
@@ -210,7 +219,7 @@
     </div>
   </details>
   <details class="section" id="section-watch" open>
-    <summary>Watch</summary>
+    <summary>Watch<span class="count" id="count-watch"></span></summary>
     <!-- With no watched nets, only a message, no controls. -->
     <div class="card" id="no-watch" hidden><div class="empty">The debug configuration watches no nets: choose some to watch and debug again.</div></div>
     <div class="plot-tools" id="plot-tools">
@@ -245,13 +254,14 @@
   </details>
   <!-- Test points: nets the build wires to FPGA pins, for a scope or a logic
        analyzer at full speed. Fixed by the build: nothing to control here. -->
-  <details class="section" id="section-test-point" open hidden>
-    <summary>Test points</summary>
+  <details class="section" id="section-test-point" open>
+    <summary>Test points<span class="count" id="count-test-point"></span></summary>
     <div class="card">
-      <div class="scroll"><table id="test-point">
-        <thead><tr><th>Name</th><th class="num">Bits</th><th>Pins</th><th>I/O standard</th></tr></thead>
+      <div class="scroll" id="test-point-table"><table id="test-point">
+        <thead><tr><th>Name</th><th class="num">Bits</th><th>Pins</th><th id="test-point-io">I/O standard</th></tr></thead>
         <tbody></tbody>
       </table></div>
+      <div class="empty" id="no-test-point" hidden>The debug configuration has no test points: choose some to wire to pins and debug again.</div>
     </div>
   </details>
 </main>
@@ -447,7 +457,7 @@
     if (saves()) return picked("color", name, fileColors[name]) || file || 7;
     return colors[name] || file || 7;
   }
-  // A Drive row's --row: unset for black, so its state keeps the usual
+  // A Drive or Test points row's --row: unset for black, so its state keeps the usual
   // driven and released colors.
   function rowColor(tr, c) {
     if (c === 7) tr.style.removeProperty("--row");
@@ -665,16 +675,43 @@
     const test_points = info.test_point || [];
     const tb = $("test-point").tBodies[0];
     tb.replaceChildren();
+    // The I/O standard column only when a test point has one: iCE40 pin
+    // files name none, and a dash said nothing (the user's request,
+    // 2026-12-05).
+    const io = test_points.some((t) => t.io_standard);
+    $("test-point-io").hidden = !io;
     for (const t of test_points) {
       const tr = document.createElement("tr");
-      // A bit left off the pins shows as a dash.
-      const pins = cell(t.pins.map((p) => p || "—").join(", "));
-      if (t.pins.length > 1) pins.title = "The first pin is the most significant bit";
+      tr.dataset.name = t.name;
+      rowColor(tr, colorOf(t.name));
+      // One line per bit with a pin, "bit N → pin P", most significant
+      // first, with the bit numbers and pins in aligned columns; bits left
+      // off the pins aren't listed (the user's choice, 2026-12-05). One
+      // bit: just its pin.
+      const pins = cell(t.pins.length === 1 ? t.pins[0] : "");
+      if (t.pins.length > 1) {
+        const grid = document.createElement("div");
+        grid.className = "bit-pins";
+        t.pins.forEach((p, i) => {
+          if (!p) return;
+          for (const [text, cls] of [["bit", "lbl"], [String(t.pins.length - 1 - i), "n"],
+            ["→ pin", "lbl"], [p, "n"]]) {
+            const span = document.createElement("span");
+            span.className = cls;
+            span.textContent = text;
+            grid.append(span);
+          }
+        });
+        pins.append(grid);
+      }
       tr.append(nameCell(t.name, t.members ? t.members.join(", ") : t.net),
-        cell(String(t.width), "num"), pins, cell(t.io_standard || "—"));
+        cell(String(t.width), "num"), pins);
+      if (io) tr.append(cell(t.io_standard || "—"));
       tb.append(tr);
     }
-    $("section-test-point").hidden = test_points.length === 0;
+    // No test points: only a message, as Drive and Watch with no nets.
+    $("no-test-point").hidden = test_points.length > 0;
+    $("test-point-table").hidden = test_points.length === 0;
     // A section with no nets shows only its message: no table, no plot.
     watching = info.watch.length > 0;
     const driving = info.drive.length > 0;
@@ -688,6 +725,11 @@
     $("drive-table").hidden = !driving;
     $("section-drive").classList.toggle("reorder", info.drive.length > 1);
     $("section-watch").classList.toggle("reorder", info.watch.length > 1);
+    // A folded section's number of nets; none for an empty one.
+    const count = (n) => (n ? ` (${n})` : "");
+    $("count-drive").textContent = count(info.drive.length);
+    $("count-watch").textContent = count(info.watch.length);
+    $("count-test-point").textContent = count((info.test_point || []).length);
   }
 
   // Dragging a drive row by its name.
@@ -987,7 +1029,7 @@
 
   $("session").onchange = (e) => { session = e.target.value; built = ""; refresh(true); };
   // Each section's folded state, remembered in this browser.
-  for (const id of ["section-drive", "section-watch"]) {
+  for (const id of ["section-drive", "section-watch", "section-test-point"]) {
     const el = $(id);
     const key = `logix-debug-panel.${id}`;
     try { if (localStorage.getItem(key) === "closed") el.open = false; } catch { /* open */ }
@@ -1021,6 +1063,7 @@
   if (hostHas("chooseNets")) {
     $("no-drive").textContent = "The debug configuration drives no nets: click Choose nets… to select nets to drive.";
     $("no-watch").firstElementChild.textContent = "The debug configuration watches no nets: click Choose nets… to select nets to watch.";
+    $("no-test-point").textContent = "The debug configuration has no test points: click Choose nets… to select nets to wire to pins.";
   }
   $("choose-nets").onclick = () => { try { host.chooseNets(); } catch (e) { showError(e); } };
   $("refresh").onclick = async () => {
@@ -1368,8 +1411,9 @@
     menu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 8))}px`;
     menu.querySelector("button[aria-checked=true]")?.focus();
   });
-  // A right-click on a row's name, watched or driven: its color, as in
-  // Logix Waveforms.
+  // A right-click on a row's name, watched, driven or a test point: its
+  // color, as in Logix Waveforms. Colors go by name, so a net's color
+  // shows in every section it's in.
   function colorMenu(section, name, e) {
     hideTip();
     select(section, name);
@@ -1386,8 +1430,9 @@
       b.onclick = () => {
         saveColor(name, c);
         closeMenu();
-        const tr = document.querySelector(`#drive tr[data-name="${CSS.escape(name)}"]`);
-        if (tr) rowColor(tr, c);
+        const n = CSS.escape(name);
+        document.querySelectorAll(`#drive tr[data-name="${n}"], #test-point tr[data-name="${n}"]`)
+          .forEach((tr) => rowColor(tr, c));
         drawPlot();
       };
       sw.append(b);
@@ -1403,6 +1448,12 @@
     if (!td) return;
     e.preventDefault();
     colorMenu("drive", td.parentElement.dataset.name, e);
+  });
+  $("test-point").addEventListener("contextmenu", (e) => {
+    const td = e.target.closest("td.name");
+    if (!td) return;
+    e.preventDefault();
+    colorMenu("test-point", td.parentElement.dataset.name, e);
   });
   document.addEventListener("mousedown", (e) => { if (!menu.contains(e.target)) closeMenu(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
